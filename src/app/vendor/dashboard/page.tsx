@@ -3,6 +3,7 @@
 import { useState, useEffect } from 'react';
 import { toast } from 'sonner';
 import { useSettings } from '@/context/SettingsContext';
+import { BUFFER_6PM_SLOT, isFivePmSlot } from '@/lib/timeSlots';
 
 export default function VendorDashboardPage() {
   const { settings } = useSettings();
@@ -196,6 +197,47 @@ export default function VendorDashboardPage() {
   };
 
   const [sendingReceipt, setSendingReceipt] = useState(false);
+  const [pushingBookingId, setPushingBookingId] = useState<string | null>(null);
+
+  const handlePushTo6Pm = async (booking: any) => {
+    const clientLabel = `${booking.firstName || ''} ${booking.lastName || ''}`.trim() || booking.ref || 'this booking';
+    if (!window.confirm(`Push ${clientLabel} from 05:00 PM to 06:00 PM?\n\nThis will move their start time to 6:00 PM, close the 5:00 PM slot on ${booking.date} so nobody else grabs it, and automatically email the client.`)) {
+      return;
+    }
+
+    setPushingBookingId(booking.id);
+    const toastId = toast.loading('Shifting booking to 6:00 PM & notifying client...');
+    try {
+      const res = await fetch('/api/vendor/push-to-6pm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bookingId: booking.id }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        toast.success(data.message || 'Booking shifted to 6:00 PM!', {
+          id: toastId,
+          duration: 8000,
+          action: data.whatsappUrl
+            ? {
+                label: 'WhatsApp Client',
+                onClick: () => window.open(data.whatsappUrl, '_blank'),
+              }
+            : undefined,
+        });
+        if (selectedBooking && selectedBooking.id === booking.id) {
+          setSelectedBooking((prev: any) => ({ ...prev, time: BUFFER_6PM_SLOT }));
+        }
+        fetchBookings();
+      } else {
+        toast.error(data.error || 'Failed to shift booking', { id: toastId });
+      }
+    } catch {
+      toast.error('Network error shifting booking', { id: toastId });
+    } finally {
+      setPushingBookingId(null);
+    }
+  };
 
   const sendReceipt = async (bookingId: string) => {
     setSendingReceipt(true);
@@ -628,7 +670,21 @@ export default function VendorDashboardPage() {
                       )}
                     </div>
                   
-                  <div className="flex gap-2 w-full md:w-auto md:justify-end">
+                  <div className="flex flex-wrap gap-2 w-full md:w-auto md:justify-end">
+                    {isFivePmSlot(booking.time || '') &&
+                      booking.status?.toUpperCase() !== 'CANCELLED' &&
+                      booking.status?.toUpperCase() !== 'COMPLETED' &&
+                      !isWaitlist &&
+                      !booking.isBlocked && (
+                        <button
+                          onClick={(e) => { e.stopPropagation(); handlePushTo6Pm(booking); }}
+                          disabled={pushingBookingId === booking.id}
+                          className="flex-1 md:flex-none px-3 py-2 md:py-1.5 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200 rounded-lg text-xs font-bold transition-colors text-center whitespace-nowrap disabled:opacity-50"
+                          title="Move 5:00 PM booking to 6:00 PM, close 5:00 PM, and email client"
+                        >
+                          {pushingBookingId === booking.id ? 'Pushing...' : 'Push to 6:00 PM →'}
+                        </button>
+                      )}
                     {(booking.status?.toUpperCase() === 'PENDING' || booking.status?.toUpperCase() === 'PENDING_VERIFICATION') && (
                       <button 
                         onClick={(e) => { e.stopPropagation(); updateBookingStatus(booking.id, 'CONFIRMED'); }}
@@ -1134,6 +1190,22 @@ export default function VendorDashboardPage() {
             
             {/* Actions Footer */}
             <div className="p-6 border-t border-gray-100 bg-white space-y-3">
+              {isFivePmSlot(selectedBooking.time || '') &&
+                selectedBooking.status?.toUpperCase() !== 'CANCELLED' &&
+                selectedBooking.status?.toUpperCase() !== 'COMPLETED' &&
+                selectedBooking.status?.toUpperCase() !== 'WAITLIST' &&
+                !selectedBooking.isBlocked && (
+                  <button
+                    onClick={() => handlePushTo6Pm(selectedBooking)}
+                    disabled={pushingBookingId === selectedBooking.id}
+                    className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-bold transition-colors flex items-center justify-center gap-2 disabled:opacity-50"
+                  >
+                    {pushingBookingId === selectedBooking.id
+                      ? 'Shifting to 6:00 PM...'
+                      : 'Push 5:00 PM Booking to 6:00 PM →'}
+                  </button>
+                )}
+
               {selectedBooking.status?.toUpperCase() !== 'CANCELLED' && selectedBooking.status?.toUpperCase() !== 'WAITLIST' && (
                 <button 
                   onClick={() => handleOpenEditModal(selectedBooking)}

@@ -26,6 +26,18 @@ if (!getApps().length) {
 }
 
 // Export getters instead of values to prevent immediate crash if app isn't initialized
-export const getAdminDb = () => getFirestore();
+let firestoreConfigured = false;
+export const getAdminDb = () => {
+  const db = getFirestore();
+  if (!firestoreConfigured) {
+    firestoreConfigured = true;
+    try {
+      db.settings({ ignoreUndefinedProperties: true });
+    } catch {
+      // Ignore if settings were already locked in a prior hot reload
+    }
+  }
+  return db;
+};
 export const getAdminAuth = () => getAuth();
 export const getAdminStorage = () => getStorage();

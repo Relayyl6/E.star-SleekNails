@@ -91,6 +91,14 @@ export function CartProvider({ children }: { children: ReactNode }) {
       }
       return [...prev, item];
     });
+    // Ensure stale expired timer from a past visit doesn't wipe newly added items
+    const savedExpiresAt = localStorage.getItem('estar_booking_expires_at');
+    if (!savedExpiresAt || parseInt(savedExpiresAt, 10) <= Date.now()) {
+      const newExpiresAt = Date.now() + 1500 * 1000;
+      localStorage.setItem('estar_booking_expires_at', newExpiresAt.toString());
+      setExpiresAt(newExpiresAt);
+      setTimeLeft(1500);
+    }
     if (openSidebar) setIsOpen(true);
   };
 
@@ -119,7 +127,14 @@ export function CartProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const savedExpiresAt = localStorage.getItem('estar_booking_expires_at');
     if (savedExpiresAt) {
-      setExpiresAt(parseInt(savedExpiresAt, 10));
+      const parsed = parseInt(savedExpiresAt, 10);
+      if (parsed > Date.now()) {
+        setExpiresAt(parsed);
+        setTimeLeft(Math.max(1, Math.floor((parsed - Date.now()) / 1000)));
+      } else {
+        // Previous session expired long ago: clear expired timer without poisoning new sessions
+        localStorage.removeItem('estar_booking_expires_at');
+      }
     }
   }, []);
 
@@ -141,39 +156,44 @@ export function CartProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!expiresAt) return;
-    const interval = setInterval(() => {
+    const handleTick = () => {
       const now = Date.now();
       const diff = Math.floor((expiresAt - now) / 1000);
       if (diff <= 0) {
+        // Never wipe cart or redirect if the client is actively in the payment/receipt upload modal
+        if (localStorage.getItem('estar_payment_started') === 'true') {
+          setTimeLeft(1);
+          return true;
+        }
         setTimeLeft(0);
-        clearInterval(interval);
-        // Automatically clear cart when time expires globally
         clearCart();
+        return false;
       } else {
         setTimeLeft(diff);
+        return true;
+      }
+    };
+
+    if (!handleTick()) return;
+    const interval = setInterval(() => {
+      if (!handleTick()) {
+        clearInterval(interval);
       }
     }, 1000);
-    // Initial check
-    const now = Date.now();
-    const diff = Math.floor((expiresAt - now) / 1000);
-    if (diff <= 0) {
-      setTimeLeft(0);
-      clearCart();
-    } else {
-      setTimeLeft(diff);
-    }
     return () => clearInterval(interval);
   }, [expiresAt, clearCart]);
 
   const startTimer = useCallback(() => {
     const savedExpiresAt = localStorage.getItem('estar_booking_expires_at');
-    if (!savedExpiresAt) {
+    const parsed = savedExpiresAt ? parseInt(savedExpiresAt, 10) : 0;
+    if (!savedExpiresAt || isNaN(parsed) || parsed <= Date.now()) {
       const newExpiresAt = Date.now() + 1500 * 1000; // 25 minutes from now
       setExpiresAt(newExpiresAt);
       localStorage.setItem('estar_booking_expires_at', newExpiresAt.toString());
       setTimeLeft(1500);
     } else {
-      setExpiresAt(parseInt(savedExpiresAt, 10));
+      setExpiresAt(parsed);
+      setTimeLeft(Math.max(1, Math.floor((parsed - Date.now()) / 1000)));
     }
   }, []);
 

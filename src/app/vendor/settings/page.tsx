@@ -17,6 +17,7 @@ export default function VendorSettingsPage() {
     heroImage: '',
     depositAmount: 5000,
     aiReceiptReviewEnabled: true,
+    bufferSlot6PmGlobal: false,
     adminEmail: 'peteratambaesther@gmail.com',
     bankDetails: 'Moniepoint, 7049022919, E.star SleekNails Luxury studio/ E.star SleekNails',
     hours: [
@@ -82,10 +83,12 @@ export default function VendorSettingsPage() {
     if (e) e.preventDefault();
     setSaving(true);
     try {
+      // Omit bufferSlot6PmDates so per-date toggles edited in Calendar are never overwritten here
+      const { bufferSlot6PmDates: _ignoreDates, ...settingsToSave } = settings as any;
       const res = await fetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(settings)
+        body: JSON.stringify(settingsToSave)
       });
       if (!res.ok) {
         toast.error('Failed to save settings. Please try again.');
@@ -299,6 +302,30 @@ export default function VendorSettingsPage() {
 
         {activeTab === 'Hours' && (
           <div className="space-y-4 pb-20">
+            {/* Global 6:00 PM Buffer Slot Toggle */}
+            <div className="p-4 bg-indigo-50/60 border border-indigo-200 rounded-2xl flex items-center justify-between gap-4 mb-6">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="font-bold text-sm text-[#1A1414]">Switch 5:00 PM → 6:00 PM (Global Buffer)</span>
+                  <span className={`px-2 py-0.5 text-[10px] font-bold rounded-full ${settings.bufferSlot6PmGlobal ? 'bg-indigo-600 text-white' : 'bg-gray-200 text-gray-700'}`}>
+                    {settings.bufferSlot6PmGlobal ? 'ON (6:00 PM Active)' : 'OFF (Default)'}
+                  </span>
+                </div>
+                <p className="text-xs text-gray-600 mt-1">
+                  Hidden by default. When ON, new bookings see <strong>6:00 PM</strong> instead of <strong>5:00 PM</strong>. You can also toggle this per date on the Calendar page.
+                </p>
+              </div>
+              <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                <input 
+                  type="checkbox" 
+                  checked={!!settings.bufferSlot6PmGlobal}
+                  onChange={e => setSettings({ ...settings, bufferSlot6PmGlobal: e.target.checked })}
+                  className="sr-only peer" 
+                />
+                <div className="w-11 h-6 bg-gray-300 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-indigo-600"></div>
+              </label>
+            </div>
+
             <p className="text-sm text-gray-500 mb-4">Set your standard operating hours. These will dictate what time slots are available to customers.</p>
             {settings.hours.map((hour, idx) => (
               <div key={hour.day} className="flex items-center justify-between p-4 border border-gray-100 rounded-xl bg-gray-50/50 gap-4">

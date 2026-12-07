@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { getAdminDb, getAdminAuth } from '@/lib/firebase/admin';
 import { sendEmail } from '@/lib/email';
 import { cookies } from 'next/headers';
+import { isBuffer6PmActive, isFivePmSlot, isSixPmSlot, normalizeTimeSlot } from '@/lib/timeSlots';
 
 export const dynamic = 'force-dynamic';
 
@@ -133,7 +134,7 @@ export async function GET(request: Request) {
       const bookedTimes = snapshot.docs
         .map(doc => doc.data())
         .filter(data => data.status !== 'CANCELLED')
-        .map(data => data.time);
+        .map(data => normalizeTimeSlot(data.time));
         
       return NextResponse.json({ bookedTimes }, { status: 200 });
     } else {
@@ -149,7 +150,7 @@ export async function GET(request: Request) {
         if (!bookingsByDate[data.date]) {
           bookingsByDate[data.date] = [];
         }
-        bookingsByDate[data.date].push(data.time);
+        bookingsByDate[data.date].push(normalizeTimeSlot(data.time));
       });
       
       return NextResponse.json({ bookingsByDate }, { status: 200 });
@@ -287,7 +288,10 @@ async function verifyReceiptWithAI(receiptUrl: string, expectedAmount: number): 
     }
     const arrayBuffer = await imageRes.arrayBuffer();
     const base64Image = Buffer.from(arrayBuffer).toString('base64');
-    const mimeType = imageRes.headers.get('content-type') || 'image/jpeg';
+    let mimeType = (imageRes.headers.get('content-type') || 'image/jpeg').split(';')[0].trim();
+    if (mimeType === 'application/octet-stream') {
+      mimeType = receiptUrl.toLowerCase().includes('.pdf') ? 'application/pdf' : 'image/jpeg';
+    }
 
     const promptText = `You are a financial receipt verification AI for E.star SleekNails, an upscale nail studio in Abuja, Nigeria.
 Analyze this payment receipt image carefully. The client was instructed to transfer a required deposit of exactly ₦${expectedAmount.toLocaleString()} NGN (or ₦${expectedAmount}).
@@ -517,28 +521,15 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Missing required fields' }, { status: 400 });
     }
 
+    const normalizedTime = normalizeTimeSlot(time);
     const db = getAdminDb();
     const bookingsRef = db.collection('bookings');
-    
-    // Check if slot is already taken
-    const existing = await bookingsRef
-      .where('date', '==', date)
-      .where('time', '==', time)
-      .get();
 
-    const isActuallyBooked = existing.docs.some(doc => {
-       const status = doc.data().status;
-       return status === 'CONFIRMED' || status === 'COMPLETED' || status === 'BLOCKED' || status === 'PENDING' || status === 'PENDING_VERIFICATION';
-    });
-
-    if (isActuallyBooked) {
-      return NextResponse.json({ success: false, error: 'Slot already booked' }, { status: 409 });
-    }
-
-    // Determine Expected Deposit & AI Review Setting
+    // Determine Expected Deposit, AI Review Setting & 6 PM Buffer Config
     let depositAmount = 5000;
     let aiReviewEnabled = true;
     let adminEmail = 'peteratambaesther@gmail.com';
+    let bufferConfig: { bufferSlot6PmGlobal?: boolean; bufferSlot6PmDates?: Record<string, boolean> } = {};
 
     try {
       const settingsDoc = await db.collection('storefront_config').doc('main').get();
@@ -547,8 +538,43 @@ export async function POST(request: Request) {
         if (sData?.depositAmount !== undefined) depositAmount = sData.depositAmount;
         if (sData?.aiReceiptReviewEnabled !== undefined) aiReviewEnabled = sData.aiReceiptReviewEnabled;
         if (sData?.adminEmail && sData.adminEmail !== 'oseghaleleonard39@gmail.com') adminEmail = sData.adminEmail;
+        bufferConfig = {
+          bufferSlot6PmGlobal: !!sData?.bufferSlot6PmGlobal,
+          bufferSlot6PmDates: sData?.bufferSlot6PmDates || {},
+        };
       }
     } catch(e) {}
+
+    // Enforce 5:00 PM <-> 6:00 PM Buffer Swap on the server
+    const swap6PmActive = isBuffer6PmActive(date, bufferConfig);
+    if (isFivePmSlot(normalizedTime) && swap6PmActive) {
+      return NextResponse.json({
+        success: false,
+        error: 'The 05:00 PM slot has been shifted to 06:00 PM for this date. Please select 06:00 PM instead.'
+      }, { status: 409 });
+    }
+    if (isSixPmSlot(normalizedTime) && !swap6PmActive) {
+      return NextResponse.json({
+        success: false,
+        error: 'The 06:00 PM buffer slot is not currently open on this date.'
+      }, { status: 409 });
+    }
+    
+    // Check if slot is already taken (normalized time match)
+    const existing = await bookingsRef
+      .where('date', '==', date)
+      .get();
+
+    const isActuallyBooked = existing.docs.some(doc => {
+       const d = doc.data();
+       const status = d.status;
+       const isActive = status === 'CONFIRMED' || status === 'COMPLETED' || status === 'BLOCKED' || status === 'PENDING' || status === 'PENDING_VERIFICATION';
+       return isActive && normalizeTimeSlot(d.time) === normalizedTime;
+    });
+
+    if (isActuallyBooked) {
+      return NextResponse.json({ success: false, error: 'Slot already booked' }, { status: 409 });
+    }
 
     const totalNum = typeof total === 'number' 
       ? total 
@@ -606,7 +632,7 @@ export async function POST(request: Request) {
       notes: notes || '',
       ref,
       date,
-      time,
+      time: normalizedTime,
       items: items || [],
       total: formattedTotal,
       photoUrl: photoUrl || inspirationLink || null,
@@ -644,7 +670,7 @@ export async function POST(request: Request) {
           instagram,
           ref,
           date,
-          time,
+          time: normalizedTime,
           items,
           total: formattedTotal,
           adminEmail,
@@ -673,7 +699,7 @@ export async function POST(request: Request) {
               <div style="background-color: #f9f9f9; padding: 15px; border-radius: 8px; margin: 20px 0;">
                 <p style="margin:0 0 8px 0;"><strong>Reference:</strong> ${ref}</p>
                 <p style="margin:0 0 8px 0;"><strong>Date:</strong> ${new Date(date + "T12:00:00").toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}</p>
-                <p style="margin:0 0 8px 0;"><strong>Time:</strong> ${time}</p>
+                <p style="margin:0 0 8px 0;"><strong>Time:</strong> ${normalizedTime}</p>
                 <h3 style="margin: 15px 0 10px 0; border-bottom: 1px solid #ddd; padding-bottom: 5px;">Services Booked</h3>
                 ${buildItemsHtml(items, formattedTotal)}
               </div>
@@ -705,7 +731,7 @@ export async function POST(request: Request) {
                 <p style="margin: 0 0 6px 0;"><strong>Email:</strong> ${email}</p>
                 <p style="margin: 0 0 6px 0;"><strong>Phone:</strong> ${phone || 'N/A'}</p>
                 ${instagram ? `<p style="margin: 0 0 6px 0;"><strong>Instagram:</strong> @${instagram}</p>` : ''}
-                <p style="margin: 0 0 6px 0;"><strong>Date & Time:</strong> ${new Date(date + "T12:00:00").toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })} @ ${time}</p>
+                <p style="margin: 0 0 6px 0;"><strong>Date & Time:</strong> ${new Date(date + "T12:00:00").toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })} @ ${normalizedTime}</p>
                 ${notes ? `<p style="margin: 0 0 6px 0;"><strong>Notes:</strong> ${notes}</p>` : ''}
                 ${photoUrl || inspirationLink ? `<p style="margin: 0 0 6px 0;"><strong>Inspiration:</strong> <a href="${photoUrl || inspirationLink}" target="_blank">View Inspiration</a></p>` : ''}
               </div>

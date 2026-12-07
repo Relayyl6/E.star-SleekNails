@@ -92,9 +92,16 @@ export default function ServicesPageClient() {
   }, []);
 
   useEffect(() => {
+    const normalizeCat = (cat: string) =>
+      (cat || '').toLowerCase().replace(/[—–-]/g, ' ').replace(/\s+/g, ' ').trim();
+
     const categoryParam = searchParams.get('category');
     if (categoryParam) {
-      const formatted = CATEGORIES.find(c => c.toLowerCase().replace(/ /g, '-') === categoryParam);
+      const normParam = normalizeCat(categoryParam.replace(/-/g, ' '));
+      const formatted = CATEGORIES.find(c =>
+        normalizeCat(c) === normParam ||
+        c.toLowerCase().replace(/ /g, '-') === categoryParam.toLowerCase()
+      );
       if (formatted) setActiveCategory(formatted);
     }
     
@@ -175,9 +182,12 @@ export default function ServicesPageClient() {
     setCustomizingService(null);
   };
 
+  const normalizeCategoryName = (cat: string) =>
+    (cat || '').toLowerCase().replace(/[—–-]/g, ' ').replace(/\s+/g, ' ').trim();
+
   const filteredServices = activeCategory === "All"
     ? servicesList
-    : servicesList.filter(s => s.category === activeCategory);
+    : servicesList.filter(s => normalizeCategoryName(s.category) === normalizeCategoryName(activeCategory));
 
   return (
     <div className="pt-32 pb-16 bg-[#FBF9F7] flex-1">
@@ -488,11 +498,11 @@ export default function ServicesPageClient() {
             { name: "BIAB on Natural Nails", image: "https://placehold.co/600x400/1a1414/ffffff.png?text=BIAB" },
             { name: "Gel Stick-On Set — Plain", image: "https://placehold.co/600x400/1a1414/ffffff.png?text=Gel+Stick-On" },
             { name: "Toenails", image: "https://placehold.co/600x400/1a1414/ffffff.png?text=Toenails" },
-            { name: "Extras", image: "https://placehold.co/600x400/1a1414/ffffff.png?text=Extras" },
-          ].map((category) => (
+            { name: "Others & Extras", target: "Others", image: "https://placehold.co/600x400/1a1414/ffffff.png?text=Extras" },
+          ].map((category: any) => (
             <Link
               key={category.name}
-              href={`/services?category=${category.name.toLowerCase().replace(/ /g, '-')}`}
+              href={`/services?category=${(category.target || category.name).toLowerCase().replace(/ /g, '-')}`}
               className="group relative overflow-hidden rounded-2xl aspect-[4/3] bg-white shadow-sm hover:shadow-xl transition-all duration-300 flex items-end"
             >
               <Image

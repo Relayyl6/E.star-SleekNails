@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { getAdminDb, getAdminAuth } from '@/lib/firebase/admin';
 import { cookies } from 'next/headers';
+import { normalizeTimeSlot } from '@/lib/timeSlots';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -61,13 +62,20 @@ export async function GET(request: Request) {
       return (a.time || '').localeCompare(b.time || '');
     });
 
-    // Fetch store operating hours from storefront config
+    // Fetch store operating hours & 6:00 PM buffer config from storefront config
     let storeHours: any[] = [];
+    let bufferSlot6PmGlobal = false;
+    let bufferSlot6PmDates: Record<string, boolean> = {};
     try {
       const configDoc = await db.collection('storefront_config').doc('main').get();
-      if (configDoc.exists && configDoc.data()?.hours) {
-        const raw = configDoc.data()?.hours;
-        storeHours = Array.isArray(raw) ? raw : Object.values(raw);
+      if (configDoc.exists) {
+        const configData = configDoc.data();
+        if (configData?.hours) {
+          const raw = configData.hours;
+          storeHours = Array.isArray(raw) ? raw : Object.values(raw);
+        }
+        bufferSlot6PmGlobal = !!configData?.bufferSlot6PmGlobal;
+        bufferSlot6PmDates = configData?.bufferSlot6PmDates || {};
       }
     } catch (e) {
       console.error('Error fetching storefront hours:', e);
@@ -90,7 +98,9 @@ export async function GET(request: Request) {
     return NextResponse.json({
       bookings,
       storeHours,
-      services
+      services,
+      bufferSlot6PmGlobal,
+      bufferSlot6PmDates
     }, { status: 200 });
   } catch (error: any) {
     console.error('GET /api/vendor/calendar Error:', error);
@@ -293,10 +303,12 @@ export async function PATCH(request: Request) {
     const targetDate = date ? date.trim() : currentData.date;
     const targetTime = time ? time.trim() : currentData.time;
 
+    const normalizedSlotTime = targetTime ? normalizeTimeSlot(targetTime) : targetTime;
+
     // CONFLICT CHECK:
     // If date or time is set or changing, verify no other active booking occupies that slot
-    if (targetDate && targetTime) {
-      const isMovingDateTime = targetDate !== currentData.date || targetTime !== currentData.time;
+    if (targetDate && normalizedSlotTime) {
+      const isMovingDateTime = targetDate !== currentData.date || normalizedSlotTime !== normalizeTimeSlot(currentData.time || '');
       
       // If moving slot, check if destination is in past or taken
       if (isMovingDateTime) {
@@ -311,20 +323,19 @@ export async function PATCH(request: Request) {
 
         const conflictSnap = await db.collection('bookings')
           .where('date', '==', targetDate)
-          .where('time', '==', targetTime)
           .get();
 
         const conflictingDoc = conflictSnap.docs.find(doc => {
           if (doc.id === id) return false;
-          const s = doc.data().status;
-          return s !== 'CANCELLED';
+          const d = doc.data();
+          return d.status !== 'CANCELLED' && normalizeTimeSlot(d.time || '') === normalizedSlotTime;
         });
 
         if (conflictingDoc) {
           const cData = conflictingDoc.data();
           const clientName = `${cData.firstName || ''} ${cData.lastName || ''}`.trim() || cData.ref || 'another client';
           return NextResponse.json({
-            error: `Conflict: Slot ${targetTime} on ${targetDate} is already booked by ${clientName}. Please choose an open slot.`
+            error: `Conflict: Slot ${normalizedSlotTime} on ${targetDate} is already booked by ${clientName}. Please choose an open slot.`
           }, { status: 409 });
         }
       }
@@ -341,7 +352,7 @@ export async function PATCH(request: Request) {
     };
 
     if (date !== undefined) updatePayload.date = targetDate;
-    if (time !== undefined) updatePayload.time = targetTime;
+    if (time !== undefined) updatePayload.time = normalizedSlotTime;
     if (firstName !== undefined) updatePayload.firstName = firstName.trim();
     if (lastName !== undefined) updatePayload.lastName = lastName.trim();
     if (email !== undefined) updatePayload.email = email.trim();
@@ -370,10 +381,58 @@ export async function PATCH(request: Request) {
     return NextResponse.json({
       success: true,
       message: 'Booking updated successfully.',
-      updated: { id, date: targetDate, time: targetTime }
+      updated: { id, date: targetDate, time: normalizedSlotTime }
     }, { status: 200 });
   } catch (error: any) {
     console.error('PATCH /api/vendor/calendar Error:', error);
+    return NextResponse.json({ error: error.message }, { status: 500 });
+  }
+}
+
+// PUT: Toggle the 5:00 PM <-> 6:00 PM buffer slot per date or globally
+export async function PUT(request: Request) {
+  try {
+    const admin = await verifyAdmin();
+    if (!admin) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
+
+    const body = await request.json();
+    const { mode, date, enabled } = body as { mode: 'date' | 'global'; date?: string; enabled: boolean };
+
+    if (typeof enabled !== 'boolean') {
+      return NextResponse.json({ error: 'enabled boolean is required' }, { status: 400 });
+    }
+
+    const db = getAdminDb();
+    const configRef = db.collection('storefront_config').doc('main');
+
+    if (mode === 'global') {
+      await configRef.set({ bufferSlot6PmGlobal: enabled }, { merge: true });
+      return NextResponse.json({
+        success: true,
+        bufferSlot6PmGlobal: enabled,
+        message: enabled
+          ? 'Global 5:00 PM -> 6:00 PM switch enabled.'
+          : 'Global 5:00 PM -> 6:00 PM switch turned off.'
+      }, { status: 200 });
+    }
+
+    if (mode === 'date' && date) {
+      await configRef.set({ bufferSlot6PmDates: { [date]: enabled } }, { merge: true });
+      return NextResponse.json({
+        success: true,
+        date,
+        enabled,
+        message: enabled
+          ? `Switched 5:00 PM to 6:00 PM on ${date}.`
+          : `Restored 5:00 PM slot (6:00 PM hidden) on ${date}.`
+      }, { status: 200 });
+    }
+
+    return NextResponse.json({ error: 'Invalid toggle parameters' }, { status: 400 });
+  } catch (error: any) {
+    console.error('PUT /api/vendor/calendar Error:', error);
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
 }

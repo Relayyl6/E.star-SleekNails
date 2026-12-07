@@ -20,8 +20,10 @@ import {
   FiAlertCircle, 
   FiX,
   FiGlobe,
-  FiFilter
+  FiFilter,
+  FiArrowRight
 } from 'react-icons/fi';
+import { BUFFER_6PM_SLOT, isBuffer6PmActive, isFivePmSlot, normalizeTimeSlot } from '@/lib/timeSlots';
 
 const STANDARD_SLOTS = ['09:00 AM', '12:00 PM', '03:00 PM', '05:00 PM'];
 const DAY_ORDER = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
@@ -66,6 +68,10 @@ export default function VendorCalendarPage() {
   const [storeHours, setStoreHours] = useState<any[]>([]);
   const [services, setServices] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [bufferSlot6PmGlobal, setBufferSlot6PmGlobal] = useState(false);
+  const [bufferSlot6PmDates, setBufferSlot6PmDates] = useState<Record<string, boolean>>({});
+  const [togglingBuffer, setTogglingBuffer] = useState(false);
+  const [pushingBookingId, setPushingBookingId] = useState<string | null>(null);
 
   // Filter state for appointments list
   const [activeFilter, setActiveFilter] = useState<'ALL' | 'ONLINE' | 'OFFLINE' | 'BLOCKED'>('ALL');
@@ -104,6 +110,8 @@ export default function VendorCalendarPage() {
         setBookings(data.bookings || []);
         if (data.storeHours) setStoreHours(data.storeHours);
         if (data.services) setServices(data.services);
+        setBufferSlot6PmGlobal(!!data.bufferSlot6PmGlobal);
+        setBufferSlot6PmDates(data.bufferSlot6PmDates || {});
       } else {
         toast.error('Failed to load calendar data');
       }
@@ -177,19 +185,27 @@ export default function VendorCalendarPage() {
     return slotMinutes <= nowMinutes;
   };
 
-  // Determine standard slots for the selected date
+  const isSwap6PmOnSelectedDay = useMemo(() => {
+    return isBuffer6PmActive(selectedDateStr, { bufferSlot6PmGlobal, bufferSlot6PmDates });
+  }, [selectedDateStr, bufferSlot6PmGlobal, bufferSlot6PmDates]);
+
+  // Determine standard slots for the selected date (respecting 5:00 PM <-> 6:00 PM buffer swap)
   const selectedDaySlots = useMemo(() => {
     const [y, m, d] = selectedDateStr.split('-').map(Number);
     const dateObj = new Date(y, m - 1, d);
     const dayName = dateObj.toLocaleDateString('en-US', { weekday: 'long' }).toLowerCase();
-    const daySetting = storeHours.find((h: any) => h.day === dayName);
+    const daySetting = storeHours.find((h: any) => (h.day || '').toLowerCase() === dayName);
 
     const isClosed = daySetting?.isClosed ?? false;
 
-    // If day is closed in store hours, standard slots are closed, but we still display any booked/offline slots
-    const set = isClosed ? new Set<string>() : new Set(STANDARD_SLOTS);
+    const baseSlots = isSwap6PmOnSelectedDay
+      ? ['09:00 AM', '12:00 PM', '03:00 PM', BUFFER_6PM_SLOT]
+      : STANDARD_SLOTS;
+
+    // If day is closed in store hours, standard slots are closed, but still display any booked/offline slots
+    const set = isClosed ? new Set<string>() : new Set(baseSlots);
     selectedDayBookings.forEach(b => {
-      if (b.time) set.add(b.time);
+      if (b.time) set.add(normalizeTimeSlot(b.time));
     });
 
     return Array.from(set).sort((a, b) => {
@@ -198,17 +214,17 @@ export default function VendorCalendarPage() {
         const match = trimmed.match(/^(\d{1,2})(?::(\d{2}))?\s*(AM|PM)?$/i);
         if (match) {
           let h = parseInt(match[1], 10);
-          let m = match[2] ? parseInt(match[2], 10) : 0;
+          let min = match[2] ? parseInt(match[2], 10) : 0;
           let ampm = match[3] ? match[3].toUpperCase() : 'AM';
           if (ampm === 'PM' && h !== 12) h += 12;
           if (ampm === 'AM' && h === 12) h = 0;
-          return h * 60 + m;
+          return h * 60 + min;
         }
         return 9999;
       };
       return parseTime(a) - parseTime(b);
     });
-  }, [selectedDateStr, storeHours, selectedDayBookings]);
+  }, [selectedDateStr, storeHours, selectedDayBookings, isSwap6PmOnSelectedDay]);
 
   const isStoreClosedOnDay = useMemo(() => {
     const [y, m, d] = selectedDateStr.split('-').map(Number);
@@ -385,6 +401,77 @@ export default function VendorCalendarPage() {
     }
   };
 
+  // Toggle 5:00 PM <-> 6:00 PM buffer slot per date or globally
+  const handleToggle6PmBuffer = async (mode: 'date' | 'global', enabled: boolean) => {
+    setTogglingBuffer(true);
+    const toastId = toast.loading(
+      mode === 'global'
+        ? `${enabled ? 'Enabling' : 'Disabling'} global 5:00 PM → 6:00 PM swap...`
+        : `${enabled ? 'Switching' : 'Restoring'} ${selectedDateStr}...`
+    );
+    try {
+      const res = await fetch('/api/vendor/calendar', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode, date: selectedDateStr, enabled }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        if (mode === 'global') {
+          setBufferSlot6PmGlobal(enabled);
+        } else {
+          setBufferSlot6PmDates(prev => ({ ...prev, [selectedDateStr]: enabled }));
+        }
+        toast.success(data.message || 'Schedule updated', { id: toastId });
+      } else {
+        toast.error(data.error || 'Failed to update schedule toggle', { id: toastId });
+      }
+    } catch {
+      toast.error('Network error toggling slot', { id: toastId });
+    } finally {
+      setTogglingBuffer(false);
+    }
+  };
+
+  // One-click Push 5:00 PM booking to 6:00 PM
+  const handlePushTo6Pm = async (booking: any) => {
+    const clientLabel = `${booking.firstName || ''} ${booking.lastName || ''}`.trim() || booking.ref || 'this booking';
+    if (!window.confirm(`Push ${clientLabel} from 05:00 PM to 06:00 PM?\n\nThis will move their appointment, close 05:00 PM on ${booking.date} so nobody else books it, and send them an automated email update.`)) {
+      return;
+    }
+
+    setPushingBookingId(booking.id);
+    const toastId = toast.loading('Shifting booking to 6:00 PM & notifying client...');
+    try {
+      const res = await fetch('/api/vendor/push-to-6pm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bookingId: booking.id }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setBufferSlot6PmDates(prev => ({ ...prev, [booking.date]: true }));
+        toast.success(data.message || 'Moved to 6:00 PM!', {
+          id: toastId,
+          duration: 8000,
+          action: data.whatsappUrl
+            ? {
+                label: 'WhatsApp Client',
+                onClick: () => window.open(data.whatsappUrl, '_blank'),
+              }
+            : undefined,
+        });
+        fetchData();
+      } else {
+        toast.error(data.error || 'Failed to push booking to 6:00 PM', { id: toastId });
+      }
+    } catch {
+      toast.error('Network error shifting booking', { id: toastId });
+    } finally {
+      setPushingBookingId(null);
+    }
+  };
+
   // Unlock / Delete Slot
   const handleUnlockSlot = async (id: string, time: string) => {
     if (!window.confirm(`Unlock slot ${time}? It will immediately be available for online booking on the website.`)) {
@@ -429,13 +516,31 @@ export default function VendorCalendarPage() {
             Lock slots for off-site clients, manage appointments, or block studio unavailable hours.
           </p>
         </div>
-        <button
-          onClick={() => handleOpenModal()}
-          className="px-6 py-3.5 bg-[#1A1414] text-white rounded-2xl text-sm font-bold hover:bg-black transition-all shadow-md flex items-center gap-2.5 shrink-0"
-        >
-          <FiLock size={16} />
-          Lock Slot / Add Offline Client
-        </button>
+        <div className="flex flex-wrap items-center gap-3 shrink-0">
+          {/* Global 5 PM -> 6 PM Buffer Switch */}
+          <label className="flex items-center gap-2.5 px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-2xl cursor-pointer hover:bg-gray-100 transition-colors">
+            <div className="text-left">
+              <p className="text-xs font-bold text-[#1A1414]">Global: Switch 5 PM → 6 PM</p>
+              <p className="text-[10px] text-gray-500">{bufferSlot6PmGlobal ? '6:00 PM open everywhere' : '6:00 PM hidden by default'}</p>
+            </div>
+            <input
+              type="checkbox"
+              checked={bufferSlot6PmGlobal}
+              disabled={togglingBuffer}
+              onChange={e => handleToggle6PmBuffer('global', e.target.checked)}
+              className="sr-only peer"
+            />
+            <div className="relative w-10 h-5 bg-gray-300 rounded-full peer peer-checked:bg-[#1A1414] after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:after:translate-x-5" />
+          </label>
+
+          <button
+            onClick={() => handleOpenModal()}
+            className="px-6 py-3.5 bg-[#1A1414] text-white rounded-2xl text-sm font-bold hover:bg-black transition-all shadow-md flex items-center gap-2.5 shrink-0"
+          >
+            <FiLock size={16} />
+            Lock Slot / Add Offline Client
+          </button>
+        </div>
       </div>
 
       {/* Overview Metric Cards */}
@@ -687,6 +792,35 @@ export default function VendorCalendarPage() {
             ))}
           </div>
 
+          {/* Per-Date 5:00 PM -> 6:00 PM Buffer Toggle */}
+          {!isPastDay && (
+            <div className={`mb-4 p-3 rounded-2xl border flex items-center justify-between gap-3 transition-colors ${
+              isSwap6PmOnSelectedDay ? 'bg-indigo-50/70 border-indigo-200' : 'bg-gray-50 border-gray-200/80'
+            }`}>
+              <div className="min-w-0">
+                <p className="text-xs font-bold text-[#1A1414] flex items-center gap-1.5">
+                  <FiClock size={12} className={isSwap6PmOnSelectedDay ? 'text-indigo-600' : 'text-gray-500'} />
+                  Switch 5:00 PM → 6:00 PM ({selectedDateStr})
+                </p>
+                <p className="text-[11px] text-gray-500 mt-0.5">
+                  {isSwap6PmOnSelectedDay
+                    ? '5:00 PM is hidden online; 6:00 PM buffer slot is visible instead.'
+                    : 'Default schedule: 6:00 PM buffer slot is hidden from public booking.'}
+                </p>
+              </div>
+              <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                <input
+                  type="checkbox"
+                  checked={isSwap6PmOnSelectedDay}
+                  disabled={togglingBuffer}
+                  onChange={e => handleToggle6PmBuffer('date', e.target.checked)}
+                  className="sr-only peer"
+                />
+                <div className="w-10 h-5 bg-gray-300 rounded-full peer peer-checked:bg-indigo-600 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:after:translate-x-5" />
+              </label>
+            </div>
+          )}
+
           {/* Time Slot List for the Selected Day */}
           <div className="space-y-3 max-h-[620px] overflow-y-auto pr-1">
             {selectedDaySlots.length === 0 && (
@@ -710,8 +844,8 @@ export default function VendorCalendarPage() {
             )}
 
             {selectedDaySlots.map(timeSlot => {
-              // Find if this slot has a booking
-              const slotBooking = selectedDayBookings.find(b => b.time === timeSlot);
+              // Find if this slot has a booking (normalized match)
+              const slotBooking = selectedDayBookings.find(b => normalizeTimeSlot(b.time || '') === normalizeTimeSlot(timeSlot));
               const isSlotInPast = isPastSlot(timeSlot);
 
               // Apply active filter if there's a booking
@@ -789,6 +923,17 @@ export default function VendorCalendarPage() {
                         )
                       ) : (
                         <>
+                          {isFivePmSlot(timeSlot) && slotBooking.status !== 'COMPLETED' && !slotBooking.isBlocked && (
+                            <button
+                              onClick={() => handlePushTo6Pm(slotBooking)}
+                              disabled={pushingBookingId === slotBooking.id}
+                              className="px-2.5 py-1 text-[11px] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-lg transition-colors flex items-center gap-1 disabled:opacity-50"
+                              title="Shift this 5:00 PM booking to 6:00 PM, close 5:00 PM, and notify client"
+                            >
+                              <FiArrowRight size={11} />
+                              {pushingBookingId === slotBooking.id ? 'Pushing...' : 'Push to 6:00 PM'}
+                            </button>
+                          )}
                           <button
                             onClick={() => handleEditBooking(slotBooking)}
                             className="p-1.5 text-gray-400 hover:text-gray-900 hover:bg-white rounded-lg transition-colors"
@@ -954,6 +1099,9 @@ export default function VendorCalendarPage() {
                       {STANDARD_SLOTS.map(s => (
                         <option key={s} value={s}>{s}</option>
                       ))}
+                    </optgroup>
+                    <optgroup label="Buffer Slot">
+                      <option value={BUFFER_6PM_SLOT}>{BUFFER_6PM_SLOT} (Hidden Buffer)</option>
                     </optgroup>
                     <optgroup label="Custom / Bulk">
                       {!editingBooking && (

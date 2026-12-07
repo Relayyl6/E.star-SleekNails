@@ -14,6 +14,8 @@ export type StoreSettings = {
   bankDetails?: string;
   policyText?: string;
   mapUrl?: string;
+  bufferSlot6PmGlobal?: boolean;
+  bufferSlot6PmDates?: Record<string, boolean>;
 };
 
 const defaultSettings: StoreSettings = {
@@ -27,6 +29,8 @@ const defaultSettings: StoreSettings = {
   mapUrl: "https://maps.app.goo.gl/C5wPhgWKkGxcmtL46?g_st=ic",
   bio: "Specializing in acrylic, hardgel, and BIAB services, creating clean, detailed, and long-lasting nail sets.",
   bankDetails: "Moniepoint, 7049022919, E.star SleekNails Luxury studio/ E.star SleekNails",
+  bufferSlot6PmGlobal: false,
+  bufferSlot6PmDates: {},
   hours: [
     { day: "Sunday", open: "14:00", close: "18:00", isClosed: true },
     { day: "Monday", open: "09:00", close: "17:00", isClosed: false },
@@ -57,7 +61,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
           setSettings(JSON.parse(cached));
         }
 
-        const res = await fetch('/api/settings');
+        const res = await fetch(`/api/settings?_t=${Date.now()}`, { cache: 'no-store' });
         if (res.ok) {
           const data = await res.json();
           // Normalize hours if it's an object from Firebase
