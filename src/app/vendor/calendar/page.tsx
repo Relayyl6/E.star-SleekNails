@@ -24,6 +24,7 @@ import {
   FiArrowRight
 } from 'react-icons/fi';
 import { BUFFER_6PM_SLOT, isBuffer6PmActive, isFivePmSlot, normalizeTimeSlot } from '@/lib/timeSlots';
+import BulkScheduleModal from './BulkScheduleModal';
 
 const STANDARD_SLOTS = ['09:00 AM', '12:00 PM', '03:00 PM', '05:00 PM'];
 const DAY_ORDER = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
@@ -80,6 +81,10 @@ export default function VendorCalendarPage() {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingBooking, setEditingBooking] = useState<any | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  // Bulk Multi-Date Lock / Unlock Modal State
+  const [isBulkModalOpen, setIsBulkModalOpen] = useState(false);
+  const [bulkInitialAction, setBulkInitialAction] = useState<'lock' | 'unlock'>('lock');
 
   // Form State
   const [formData, setFormData] = useState({
@@ -472,6 +477,42 @@ export default function VendorCalendarPage() {
     }
   };
 
+  // Quick unlock all blocked slots on the selected day
+  const selectedDayBlockedSlots = useMemo(
+    () => selectedDayBookings.filter(b => b.isBlocked),
+    [selectedDayBookings]
+  );
+
+  const handleUnlockEntireDay = async () => {
+    if (selectedDayBlockedSlots.length === 0) return;
+    if (!window.confirm(`Unlock all ${selectedDayBlockedSlots.length} locked slot(s) on ${selectedDateStr}? Real client bookings will not be affected.`)) {
+      return;
+    }
+
+    const toastId = toast.loading('Unlocking locked slots...');
+    try {
+      const times = selectedDayBlockedSlots.map(b => normalizeTimeSlot(b.time || '')).filter(Boolean);
+      const res = await fetch('/api/vendor/calendar', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          entries: [{ date: selectedDateStr, times }],
+          onlyBlocked: true,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        toast.success(data.message || `Unlocked slots on ${selectedDateStr}`, { id: toastId });
+        fetchData();
+      } else {
+        toast.error(data.error || 'Failed to unlock day', { id: toastId });
+      }
+    } catch (e) {
+      console.error(e);
+      toast.error('Network error', { id: toastId });
+    }
+  };
+
   // Unlock / Delete Slot
   const handleUnlockSlot = async (id: string, time: string) => {
     if (!window.confirm(`Unlock slot ${time}? It will immediately be available for online booking on the website.`)) {
@@ -532,6 +573,17 @@ export default function VendorCalendarPage() {
             />
             <div className="relative w-10 h-5 bg-gray-300 rounded-full peer peer-checked:bg-[#1A1414] after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:after:translate-x-5" />
           </label>
+
+          <button
+            onClick={() => {
+              setBulkInitialAction('lock');
+              setIsBulkModalOpen(true);
+            }}
+            className="px-5 py-3.5 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 rounded-2xl text-sm font-bold transition-all flex items-center gap-2 shrink-0"
+          >
+            <FiCalendar size={16} />
+            Bulk Lock / Unlock
+          </button>
 
           <button
             onClick={() => handleOpenModal()}
@@ -755,6 +807,16 @@ export default function VendorCalendarPage() {
                 </span>
               ) : (
                 <>
+                  {selectedDayBlockedSlots.length > 0 && (
+                    <button
+                      onClick={handleUnlockEntireDay}
+                      className="px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-xs font-bold transition-colors flex items-center gap-1"
+                      title="Unlock all locked slots on this day (preserves real client bookings)"
+                    >
+                      <FiUnlock size={12} />
+                      Unlock Day
+                    </button>
+                  )}
                   <button
                     onClick={handleLockEntireDay}
                     className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-xs font-bold transition-colors flex items-center gap-1"
@@ -1271,6 +1333,18 @@ export default function VendorCalendarPage() {
             </form>
           </div>
         </div>
+      )}
+      {/* BULK MULTI-DATE LOCK / UNLOCK MINI-CALENDAR MODAL */}
+      {isBulkModalOpen && (
+        <BulkScheduleModal
+          isOpen={isBulkModalOpen}
+          onClose={() => setIsBulkModalOpen(false)}
+          onSuccess={fetchData}
+          todayStr={todayStr}
+          initialMonth={currentMonth}
+          initialAction={bulkInitialAction}
+          bookingsByDate={bookingsByDate}
+        />
       )}
     </div>
   );

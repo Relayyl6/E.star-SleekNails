@@ -59,7 +59,14 @@ export default function Footer() {
         <div className="flex flex-col md:flex-row items-center gap-2 md:gap-4 text-center md:text-left">
           <p>© {new Date().getFullYear()} {settings.name}. All rights reserved.</p>
           <span className="hidden md:inline text-white/20">|</span>
-          <p>Made by Yemuel — 09064982841</p>
+          <a
+            href={`https://wa.me/2349064982841?text=${encodeURIComponent(`Hi, I saw the site you built for ${settings.name || 'E.star SleekNails'} and I'd love to get one for my brand.`)}`}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="hover:text-white underline-offset-4 hover:underline transition-colors"
+          >
+            Made by Yemuel — 09064982841
+          </a>
         </div>
         <div className="flex items-center gap-4">
           <a href={`https://instagram.com/${settings.instagram?.replace('@', '')}`} target="_blank" rel="noreferrer" className="hover:text-white transition-colors">Instagram</a>

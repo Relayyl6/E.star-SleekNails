@@ -117,6 +117,116 @@ export async function POST(request: Request) {
     }
 
     const body = await request.json();
+
+    // Disallow creating bookings or locking slots on past dates
+    const today = new Date();
+    const pad = (n: number) => n.toString().padStart(2, '0');
+    const todayStr = `${today.getFullYear()}-${pad(today.getMonth() + 1)}-${pad(today.getDate())}`;
+
+    // BULK MULTI-DATE LOCK MODE: { entries: Array<{ date: string; times: string[] }>, notes?: string }
+    if (Array.isArray(body.entries)) {
+      const rawEntries: Array<{ date: string; times: string[] }> = body.entries;
+      const validEntries = rawEntries
+        .filter(e => e && typeof e.date === 'string' && e.date >= todayStr && Array.isArray(e.times) && e.times.length > 0)
+        .map(e => ({
+          date: e.date.trim(),
+          times: Array.from(new Set(e.times.map(t => normalizeTimeSlot(t)).filter(Boolean)))
+        }))
+        .filter(e => e.times.length > 0);
+
+      if (validEntries.length === 0) {
+        return NextResponse.json({ error: 'Please select at least one future date and time slot to lock.' }, { status: 400 });
+      }
+
+      const sortedDates = validEntries.map(e => e.date).sort();
+      const minDate = sortedDates[0];
+      const maxDate = sortedDates[sortedDates.length - 1];
+
+      const db = getAdminDb();
+      const existingSnap = await db.collection('bookings')
+        .where('date', '>=', minDate)
+        .where('date', '<=', maxDate)
+        .get();
+
+      const occupiedSet = new Set<string>();
+      existingSnap.docs.forEach(doc => {
+        const d = doc.data();
+        if (d.status !== 'CANCELLED' && d.date && d.time) {
+          occupiedSet.add(`${d.date}|${normalizeTimeSlot(d.time)}`);
+        }
+      });
+
+      const notesStr = typeof body.notes === 'string' && body.notes.trim()
+        ? body.notes.trim()
+        : 'Blocked by studio';
+      const nowIso = new Date().toISOString();
+
+      const toCreate: any[] = [];
+      let skippedCount = 0;
+
+      for (const entry of validEntries) {
+        for (const slotTime of entry.times) {
+          const key = `${entry.date}|${slotTime}`;
+          if (occupiedSet.has(key)) {
+            skippedCount++;
+            continue;
+          }
+          occupiedSet.add(key);
+
+          const randomRefNum = Math.floor(100000 + Math.random() * 900000);
+          const docId = `offline_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+          toCreate.push({
+            id: docId,
+            ref: `BLK-${randomRefNum}`,
+            date: entry.date,
+            time: slotTime,
+            status: 'CONFIRMED',
+            source: 'OFFLINE',
+            isOffline: true,
+            isBlocked: true,
+            firstName: 'Blocked',
+            lastName: 'Slot',
+            email: '',
+            phone: '',
+            instagram: '',
+            notes: notesStr,
+            serviceName: '',
+            items: [{ name: 'Blocked Time Slot', price: '₦0', quantity: 1 }],
+            total: '₦0',
+            createdAt: nowIso
+          });
+        }
+      }
+
+      if (toCreate.length === 0) {
+        return NextResponse.json({
+          error: 'All selected slots across those dates are already occupied or locked.'
+        }, { status: 409 });
+      }
+
+      // Commit in Firestore batches (max 400 ops per batch)
+      const CHUNK_SIZE = 400;
+      for (let i = 0; i < toCreate.length; i += CHUNK_SIZE) {
+        const batch = db.batch();
+        const chunk = toCreate.slice(i, i + CHUNK_SIZE);
+        for (const payload of chunk) {
+          batch.set(db.collection('bookings').doc(payload.id), payload);
+        }
+        await batch.commit();
+      }
+
+      const lockedDatesCount = new Set(toCreate.map(d => d.date)).size;
+      return NextResponse.json({
+        success: true,
+        count: toCreate.length,
+        skippedCount,
+        datesCount: lockedDatesCount,
+        message: skippedCount > 0
+          ? `Locked ${toCreate.length} slot(s) across ${lockedDatesCount} date(s). (${skippedCount} already-booked/locked slot(s) skipped)`
+          : `Successfully locked ${toCreate.length} slot(s) across ${lockedDatesCount} date(s).`
+      }, { status: 200 });
+    }
+
     const {
       date,
       time, // string or array of strings, e.g. "12:00 PM" or ["09:00 AM", "12:00 PM", "03:00 PM", "05:00 PM"]
@@ -134,11 +244,6 @@ export async function POST(request: Request) {
     if (!date || !time) {
       return NextResponse.json({ error: 'Date and time are required' }, { status: 400 });
     }
-
-    // Disallow creating bookings or locking slots on past dates
-    const today = new Date();
-    const pad = (n: number) => n.toString().padStart(2, '0');
-    const todayStr = `${today.getFullYear()}-${pad(today.getMonth() + 1)}-${pad(today.getDate())}`;
 
     if (date < todayStr) {
       return NextResponse.json({ error: 'Cannot lock or create bookings for past dates.' }, { status: 400 });
@@ -227,7 +332,7 @@ export async function POST(request: Request) {
   }
 }
 
-// DELETE: Unlock a blocked slot / delete an offline booking
+// DELETE: Unlock a blocked slot / delete an offline booking (single ?id= OR bulk JSON body)
 export async function DELETE(request: Request) {
   try {
     const admin = await verifyAdmin();
@@ -237,24 +342,109 @@ export async function DELETE(request: Request) {
 
     const { searchParams } = new URL(request.url);
     const id = searchParams.get('id');
-
-    if (!id) {
-      return NextResponse.json({ error: 'Missing booking ID' }, { status: 400 });
-    }
-
     const db = getAdminDb();
-    const docRef = db.collection('bookings').doc(id);
-    const snap = await docRef.get();
 
-    if (!snap.exists) {
-      return NextResponse.json({ error: 'Booking not found' }, { status: 404 });
+    // Single slot unlock via query param ?id=...
+    if (id) {
+      const docRef = db.collection('bookings').doc(id);
+      const snap = await docRef.get();
+
+      if (!snap.exists) {
+        return NextResponse.json({ error: 'Booking not found' }, { status: 404 });
+      }
+
+      await docRef.delete();
+
+      return NextResponse.json({
+        success: true,
+        message: 'Slot successfully unlocked and available for online booking.'
+      }, { status: 200 });
     }
 
-    await docRef.delete();
+    // Bulk multi-date unlock via JSON body: { entries: Array<{ date: string; times: string[] }>, onlyBlocked?: boolean }
+    let body: any = null;
+    try {
+      body = await request.json();
+    } catch {
+      return NextResponse.json({ error: 'Missing booking ID or bulk unlock entries' }, { status: 400 });
+    }
+
+    if (!body || !Array.isArray(body.entries) || body.entries.length === 0) {
+      return NextResponse.json({ error: 'Please select at least one date and time slot to unlock.' }, { status: 400 });
+    }
+
+    const onlyBlocked = body.onlyBlocked !== false; // default true: protect real client bookings
+    const validEntries: Array<{ date: string; times: string[] }> = body.entries
+      .filter((e: any) => e && typeof e.date === 'string' && Array.isArray(e.times) && e.times.length > 0)
+      .map((e: any) => ({
+        date: e.date.trim(),
+        times: Array.from(new Set(e.times.map((t: string) => normalizeTimeSlot(t)).filter(Boolean)))
+      }))
+      .filter((e: any) => e.times.length > 0);
+
+    if (validEntries.length === 0) {
+      return NextResponse.json({ error: 'No valid dates/times provided to unlock.' }, { status: 400 });
+    }
+
+    const sortedDates = validEntries.map(e => e.date).sort();
+    const minDate = sortedDates[0];
+    const maxDate = sortedDates[sortedDates.length - 1];
+
+    const targetKeys = new Set<string>();
+    validEntries.forEach(entry => {
+      entry.times.forEach(t => targetKeys.add(`${entry.date}|${t}`));
+    });
+
+    const snap = await db.collection('bookings')
+      .where('date', '>=', minDate)
+      .where('date', '<=', maxDate)
+      .get();
+
+    const docsToDelete: any[] = [];
+    const unlockedDates = new Set<string>();
+    let protectedCount = 0;
+
+    snap.docs.forEach(doc => {
+      const d = doc.data();
+      if (!d.date || !d.time || d.status === 'CANCELLED') return;
+      const key = `${d.date}|${normalizeTimeSlot(d.time)}`;
+      if (!targetKeys.has(key)) return;
+
+      if (onlyBlocked && !d.isBlocked) {
+        protectedCount++;
+        return;
+      }
+
+      docsToDelete.push(doc.ref);
+      unlockedDates.add(d.date);
+    });
+
+    if (docsToDelete.length === 0) {
+      return NextResponse.json({
+        success: true,
+        count: 0,
+        protectedCount,
+        message: protectedCount > 0
+          ? `No locked slots found to unlock (${protectedCount} real client booking(s) were protected).`
+          : 'No locked slots found on the selected dates/times.'
+      }, { status: 200 });
+    }
+
+    const CHUNK_SIZE = 400;
+    for (let i = 0; i < docsToDelete.length; i += CHUNK_SIZE) {
+      const batch = db.batch();
+      docsToDelete.slice(i, i + CHUNK_SIZE).forEach(ref => batch.delete(ref));
+      await batch.commit();
+    }
 
     return NextResponse.json({
       success: true,
-      message: 'Slot successfully unlocked and available for online booking.'
+      count: docsToDelete.length,
+      datesCount: unlockedDates.size,
+      protectedCount,
+      message: protectedCount > 0
+        ? `Unlocked ${docsToDelete.length} slot(s) across ${unlockedDates.size} date(s). (${protectedCount} real client booking(s) protected)`
+        : `Successfully unlocked ${docsToDelete.length} slot(s) across ${unlockedDates.size} date(s).`
     }, { status: 200 });
   } catch (error: any) {
     console.error('DELETE /api/vendor/calendar Error:', error);
