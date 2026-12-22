@@ -101,7 +101,11 @@ export default function VendorDashboardPage() {
       
       if (bookingsRes.ok) {
         const bookingsData = await bookingsRes.json();
-        allData = [...allData, ...bookingsData];
+        // Exclude internal blocked-time slots from the bookings overview & pipeline (managed on Calendar)
+        const realBookings = (Array.isArray(bookingsData) ? bookingsData : []).filter(
+          (b: any) => !b.isBlocked && !b.ref?.startsWith('BLK-') && !(b.firstName === 'Blocked' && b.lastName === 'Slot')
+        );
+        allData = [...allData, ...realBookings];
       }
       
       if (waitlistRes.ok) {
